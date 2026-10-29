@@ -15,7 +15,7 @@ elseif(MB_UL_LINUX AND "${MB_UL_DEPLOY_TARGET}" STREQUAL "linuxAppDir")
 elseif(MB_UL_MACOS)
     set(impl_BIN_PACKAGE_SUBDIR_BASE "${PROJECT_NAME}.app")
     set(impl_BIN_PACKAGE_SUBDIR
-        "${impl_BIN_PACKAGE_SUBDIR_BASE}/Contents/MacOs"
+        "${impl_BIN_PACKAGE_SUBDIR_BASE}/Contents/MacOS"
     )
 endif()
 

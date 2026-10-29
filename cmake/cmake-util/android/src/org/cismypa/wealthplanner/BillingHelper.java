@@ -2,6 +2,8 @@ package org.cismypa.wealthplanner;
 
 import android.app.Activity;
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import com.android.billingclient.api.AcknowledgePurchaseParams;
@@ -22,33 +24,51 @@ import java.util.List;
 public class BillingHelper implements PurchasesUpdatedListener {
     private static final String TAG = "BillingHelper";
     private static final String PRODUCT_ID = "remove_ads";
+    private static final int ACKNOWLEDGEMENT_RETRY_LIMIT = 3;
+    private static final long ACKNOWLEDGEMENT_RETRY_DELAY_MS = 2_000L;
 
     private static BillingHelper instance;
     private BillingClient billingClient;
     private Activity activity;
     private ProductDetails removeAdsProduct;
+    private boolean connectionInProgress;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     public static void initialize(Context context) {
         if (!(context instanceof Activity)) {
             Log.e(TAG, "Context is not an Activity");
             return;
         }
-        instance = new BillingHelper();
-        instance.activity = (Activity) context;
-        instance.connect();
+        Activity currentActivity = (Activity) context;
+        currentActivity.runOnUiThread(() -> {
+            if (instance == null) {
+                instance = new BillingHelper();
+            }
+            instance.activity = currentActivity;
+            instance.connect();
+        });
     }
 
     private void connect() {
-        billingClient = BillingClient.newBuilder(activity)
-                .setListener(this)
-                .enablePendingPurchases(
-                        PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
-                .enableAutoServiceReconnection()
-                .build();
+        if (billingClient == null) {
+            billingClient = BillingClient.newBuilder(activity)
+                    .setListener(this)
+                    .enablePendingPurchases(
+                            PendingPurchasesParams.newBuilder().enableOneTimeProducts().build())
+                    .enableAutoServiceReconnection()
+                    .build();
+        }
+        if (billingClient.isReady()) {
+            queryExistingPurchases();
+            return;
+        }
+        if (connectionInProgress) return;
+        connectionInProgress = true;
 
         billingClient.startConnection(new BillingClientStateListener() {
             @Override
             public void onBillingSetupFinished(BillingResult result) {
+                connectionInProgress = false;
                 if (result.getResponseCode() == BillingClient.BillingResponseCode.OK) {
                     Log.d(TAG, "Billing client connected");
                     queryExistingPurchases();
@@ -59,6 +79,7 @@ public class BillingHelper implements PurchasesUpdatedListener {
 
             @Override
             public void onBillingServiceDisconnected() {
+                connectionInProgress = false;
                 Log.w(TAG, "Billing service disconnected");
                 removeAdsProduct = null;
             }
@@ -77,7 +98,6 @@ public class BillingHelper implements PurchasesUpdatedListener {
                             && purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
                         Log.d(TAG, "Existing remove_ads purchase found");
                         acknowledgePurchase(purchase);
-                        nativeOnPurchaseResult(true);
                         return;
                     }
                 }
@@ -86,21 +106,24 @@ public class BillingHelper implements PurchasesUpdatedListener {
     }
 
     public static void launchPurchaseFlow(Context context) {
-        if (instance == null || instance.billingClient == null) {
-            Log.e(TAG, "BillingHelper not initialized");
-            nativeOnPurchaseResult(false);
-            return;
-        }
         if (!(context instanceof Activity)) {
             nativeOnPurchaseResult(false);
             return;
         }
+        Activity currentActivity = (Activity) context;
+        currentActivity.runOnUiThread(() -> {
+            if (instance == null) {
+                instance = new BillingHelper();
+            }
+            instance.activity = currentActivity;
+            instance.launchPurchaseFlow();
+        });
+    }
 
-        instance.activity = (Activity) context;
-
-        if (!instance.billingClient.isReady()) {
+    private void launchPurchaseFlow() {
+        if (billingClient == null || !billingClient.isReady()) {
             Log.w(TAG, "Billing client not ready, reconnecting");
-            instance.connect();
+            connect();
             nativeOnPurchaseResult(false);
             return;
         }
@@ -113,7 +136,7 @@ public class BillingHelper implements PurchasesUpdatedListener {
                                 .build()))
                 .build();
 
-        instance.billingClient.queryProductDetailsAsync(queryParams, (result, queryProductDetailsResult) -> {
+        billingClient.queryProductDetailsAsync(queryParams, (result, queryProductDetailsResult) -> {
             List<ProductDetails> productDetailsList = queryProductDetailsResult.getProductDetailsList();
             if (result.getResponseCode() != BillingClient.BillingResponseCode.OK
                     || productDetailsList == null
@@ -123,17 +146,17 @@ public class BillingHelper implements PurchasesUpdatedListener {
                 return;
             }
 
-            instance.removeAdsProduct = productDetailsList.get(0);
+            removeAdsProduct = productDetailsList.get(0);
             BillingFlowParams.ProductDetailsParams productDetailsParams =
-                    productDetailsParamsFor(instance.removeAdsProduct);
+                    productDetailsParamsFor(removeAdsProduct);
 
             BillingFlowParams flowParams = BillingFlowParams.newBuilder()
                     .setProductDetailsParamsList(Collections.singletonList(productDetailsParams))
                     .build();
 
-            instance.activity.runOnUiThread(() -> {
-                BillingResult flowResult = instance.billingClient.launchBillingFlow(
-                        instance.activity, flowParams);
+            activity.runOnUiThread(() -> {
+                BillingResult flowResult = billingClient.launchBillingFlow(
+                        activity, flowParams);
                 if (flowResult.getResponseCode() != BillingClient.BillingResponseCode.OK) {
                     Log.e(TAG, "Launch billing flow failed: " + flowResult.getDebugMessage());
                     nativeOnPurchaseResult(false);
@@ -170,9 +193,9 @@ public class BillingHelper implements PurchasesUpdatedListener {
     public void onPurchasesUpdated(BillingResult result, List<Purchase> purchases) {
         if (result.getResponseCode() == BillingClient.BillingResponseCode.OK && purchases != null) {
             for (Purchase purchase : purchases) {
-                if (purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
+                if (purchase.getProducts().contains(PRODUCT_ID)
+                        && purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
                     acknowledgePurchase(purchase);
-                    nativeOnPurchaseResult(true);
                     return;
                 }
             }
@@ -185,8 +208,14 @@ public class BillingHelper implements PurchasesUpdatedListener {
     }
 
     private void acknowledgePurchase(Purchase purchase) {
-        if (purchase.isAcknowledged()) return;
+        if (purchase.isAcknowledged()) {
+            nativeOnPurchaseResult(true);
+            return;
+        }
+        acknowledgePurchase(purchase, 0);
+    }
 
+    private void acknowledgePurchase(Purchase purchase, int retryCount) {
         AcknowledgePurchaseParams params = AcknowledgePurchaseParams.newBuilder()
                 .setPurchaseToken(purchase.getPurchaseToken())
                 .build();
@@ -194,8 +223,16 @@ public class BillingHelper implements PurchasesUpdatedListener {
         billingClient.acknowledgePurchase(params, result -> {
             if (result.getResponseCode() == BillingClient.BillingResponseCode.OK) {
                 Log.d(TAG, "Purchase acknowledged");
+                nativeOnPurchaseResult(true);
             } else {
                 Log.w(TAG, "Acknowledge failed: " + result.getDebugMessage());
+                if (retryCount < ACKNOWLEDGEMENT_RETRY_LIMIT) {
+                    long delayMs = ACKNOWLEDGEMENT_RETRY_DELAY_MS << retryCount;
+                    mainHandler.postDelayed(() -> acknowledgePurchase(purchase, retryCount + 1), delayMs);
+                } else {
+                    // A later purchase query retries without persisting an unacknowledged entitlement.
+                    nativeOnPurchaseResult(false);
+                }
             }
         });
     }
